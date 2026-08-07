@@ -481,6 +481,55 @@ button {
   background: #8b674e;
 }
 
+.merge-section {
+  margin-top: 18px;
+}
+
+.merge-section .field-title {
+  margin-bottom: 10px;
+  color: var(--accent-dark);
+}
+
+.merge-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.merge-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: #fbf3e8;
+}
+
+.merge-name {
+  font-weight: 700;
+  min-width: 96px;
+}
+
+.merge-meta {
+  flex: 1;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.merge-img {
+  font-size: 18px;
+}
+
+.merge-empty {
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: #f6ede1;
+  color: var(--muted);
+}
+
 @media (max-width: 960px) {
   .app-header,
   .hero,

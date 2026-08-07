@@ -474,11 +474,12 @@ function clampRating(value) {
 }
 
 // 按菜名（忽略大小写与首尾空格）合并两人各自的菜品。
-// 同名菜品：保留本机记录为基础，累加对方的点单次数、合并标签，其余字段取较完整的一方。
+// 同名菜品：保留本机记录为基础，累加点单次数、合并标签，其余字段取较完整的一方。
+// 返回合并后的菜品列表，以及用于预览的「新增」与「合并」明细。
 function mergeDishes(localDishes = [], incomingDishes = []) {
   const map = new Map();
-  let addedDishes = 0;
-  let updatedDishes = 0;
+  const addedList = [];
+  const mergedList = [];
   const keyOf = (dish) => String(dish.name || '').trim().toLowerCase();
 
   localDishes.forEach((dish) => {
@@ -495,11 +496,19 @@ function mergeDishes(localDishes = [], incomingDishes = []) {
     }
     const existing = map.get(key);
     if (existing) {
+      const oldOrderCount = Number(existing.orderCount) || 0;
+      const incomingOrderCount = Number(dish.orderCount) || 0;
+      const existingTags = existing.tags || [];
+      const incomingTags = dish.tags || [];
+      const addedTags = incomingTags.filter((tag) => !existingTags.includes(tag));
+      const fromRating = Number(existing.rating) || 0;
+      const toRating = clampRating((fromRating + (Number(dish.rating) || 0)) / 2);
+
       map.set(key, {
         ...existing,
-        orderCount: (Number(existing.orderCount) || 0) + (Number(dish.orderCount) || 0),
-        tags: Array.from(new Set([...(existing.tags || []), ...(dish.tags || [])])),
-        rating: clampRating(((Number(existing.rating) || 0) + (Number(dish.rating) || 0)) / 2),
+        orderCount: oldOrderCount + incomingOrderCount,
+        tags: Array.from(new Set([...existingTags, ...incomingTags])),
+        rating: toRating,
         review: existing.review || dish.review || '',
         note: existing.note || dish.note || '',
         cost: Number(existing.cost) > 0 ? existing.cost : Number(dish.cost) || 0,
@@ -508,49 +517,87 @@ function mergeDishes(localDishes = [], incomingDishes = []) {
         createdAt: Math.min(Number(existing.createdAt) || Date.now(), Number(dish.createdAt) || Date.now()),
         updatedAt: Math.max(Number(existing.updatedAt) || 0, Number(dish.updatedAt) || 0),
       });
-      updatedDishes += 1;
+
+      mergedList.push({
+        name: dish.name,
+        fromOrderCount: oldOrderCount,
+        toOrderCount: oldOrderCount + incomingOrderCount,
+        addedTags,
+        fromRating,
+        toRating,
+        hadImage: !!existing.imageData,
+        willHaveImage: !!(existing.imageData || dish.imageData),
+      });
     } else {
       map.set(key, { ...dish });
-      addedDishes += 1;
+      addedList.push({
+        name: dish.name,
+        category: dish.category,
+        willHaveImage: !!dish.imageData,
+      });
     }
   });
 
   return {
     dishes: Array.from(map.values()).map(normalizeDish),
-    addedDishes,
-    updatedDishes,
+    addedDishes: addedList.length,
+    updatedDishes: mergedList.length,
+    addedList,
+    mergedList,
   };
 }
 
-// 计算合并后的数据快照与摘要，不写入存储（纯函数，便于预览）。
+// 用「聚餐主题 + 菜品明细（dishId|数量）」生成历史清单指纹，用于跨设备去重。
+// 主题和菜品完全一致的历史清单视为同一份，重复导入时会被跳过而不重复累加。
+function checklistSignature(checklist = {}) {
+  const items = (checklist.items || [])
+    .map((item) => `${item.dishId}|${Number(item.quantity) || 0}`)
+    .sort()
+    .join(';');
+  return `${String(checklist.occasion || '').trim()}::${items}`;
+}
+
+// 计算合并后的数据快照与明细，不写入存储（纯函数，便于预览）。
+// 历史清单按指纹去重：主题与菜品明细都相同的记录视为同一份，不会重复导入。
 export function computeMergedData(localData = {}, incomingData = {}) {
   const localDishes = (localData.dishes || []).map(normalizeDish);
   const incomingDishes = (incomingData.dishes || []).map(normalizeDish);
-  const { dishes, addedDishes, updatedDishes } = mergeDishes(localDishes, incomingDishes);
+  const { dishes, addedDishes, updatedDishes, addedList, mergedList } = mergeDishes(
+    localDishes,
+    incomingDishes,
+  );
 
-  const categories = normalizeCategoryList([
-    ...(localData.categories || []),
-    ...(incomingData.categories || []),
-  ]);
-  const localCategorySet = new Set(normalizeCategoryList(localData.categories || []));
-  const addedCategories = categories.filter((item) => !localCategorySet.has(item)).length;
+  const localCategories = normalizeCategoryList(localData.categories || []);
+  const categories = normalizeCategoryList([...localCategories, ...(incomingData.categories || [])]);
+  const addedCategoriesList = categories.filter((item) => !localCategories.includes(item));
 
-  const tags = normalizeTagList([...(localData.tags || []), ...(incomingData.tags || [])]);
   const localTagNames = new Set(
     (localData.tags || []).map((tag) => (typeof tag === 'string' ? tag : tag?.name || '')),
   );
-  const addedTags = tags.filter((tag) => !localTagNames.has(tag.name)).length;
+  const tags = normalizeTagList([...(localData.tags || []), ...(incomingData.tags || [])]);
+  const addedTagsList = tags.filter((tag) => !localTagNames.has(tag.name));
 
   const localChecklists = (localData.checklists || []).map(normalizeChecklist);
   const incomingChecklists = (incomingData.checklists || []).map(normalizeChecklist);
-  const seenChecklistIds = new Set(localChecklists.map((item) => item.id));
+  const seenSignatures = new Set(localChecklists.map(checklistSignature));
   const checklists = [...localChecklists];
+  const addedChecklistsList = [];
   let addedChecklists = 0;
+  let duplicateChecklists = 0;
   incomingChecklists.forEach((item) => {
-    if (!seenChecklistIds.has(item.id)) {
+    const signature = checklistSignature(item);
+    if (seenSignatures.has(signature)) {
+      duplicateChecklists += 1;
+    } else {
       checklists.push(item);
-      seenChecklistIds.add(item.id);
+      seenSignatures.add(signature);
       addedChecklists += 1;
+      addedChecklistsList.push({
+        occasion: item.occasion,
+        generatedAt: item.generatedAt,
+        dinerCount: item.dinerCount,
+        totalCost: Number(item.totalCost || 0),
+      });
     }
   });
 
@@ -568,9 +615,18 @@ export function computeMergedData(localData = {}, incomingData = {}) {
     summary: {
       addedDishes,
       updatedDishes,
-      addedCategories,
-      addedTags,
+      addedCategories: addedCategoriesList.length,
+      addedTags: addedTagsList.length,
       addedChecklists,
+      duplicateChecklists,
+    },
+    details: {
+      addedDishes: addedList,
+      mergedDishes: mergedList,
+      addedCategories: addedCategoriesList,
+      addedTags: addedTagsList.map((tag) => tag.name),
+      addedChecklists: addedChecklistsList,
+      duplicateChecklists,
     },
   };
 }

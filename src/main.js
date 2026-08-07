@@ -43,6 +43,7 @@ const state = {
   selectedChecklistId: null,
   editingDishId: null,
   dishDraft: null,
+  mergePreview: null,
   categoryInput: '',
   categoryEditTarget: '',
   newTagName: '',
@@ -554,8 +555,119 @@ function render() {
         ${content}
       </main>
       ${state.dishDraft ? renderDishForm() : ''}
+      ${state.mergePreview ? renderMergePreview() : ''}
       <input type="file" id="backup-import-input" accept="application/json" hidden />
       <input type="file" id="backup-merge-input" accept="application/json" hidden />
+    </div>
+  `;
+}
+
+function renderMergePreview() {
+  const { summary, details } = state.mergePreview;
+  const hasChanges =
+    summary.addedDishes + summary.updatedDishes + summary.addedCategories + summary.addedTags + summary.addedChecklists > 0;
+
+  const addedDishRows = details.addedDishes.length
+    ? details.addedDishes
+        .map(
+          (dish) => `
+            <li class="merge-row">
+              <span class="merge-name">${escapeHtml(dish.name)}</span>
+              <span class="merge-meta">新增 · ${escapeHtml(dish.category || '')}</span>
+              ${dish.willHaveImage ? '<span class="merge-img" title="含图片">📷</span>' : ''}
+            </li>`,
+        )
+        .join('')
+    : '<li class="merge-empty">无</li>';
+
+  const mergedDishRows = details.mergedDishes.length
+    ? details.mergedDishes
+        .map(
+          (dish) => `
+            <li class="merge-row">
+              <span class="merge-name">${escapeHtml(dish.name)}</span>
+              <span class="merge-meta">
+                点单 ${dish.fromOrderCount}→${dish.toOrderCount} 次${
+            dish.addedTags.length ? ' · 标签 +' + escapeHtml(dish.addedTags.join('、')) : ''
+          } · 推荐 ${dish.fromRating}/5→${dish.toRating}/5
+              </span>
+              ${dish.willHaveImage ? '<span class="merge-img" title="含图片">📷</span>' : ''}
+            </li>`,
+        )
+        .join('')
+    : '<li class="merge-empty">无</li>';
+
+  const checklistRows = details.addedChecklists.length
+    ? details.addedChecklists
+        .map(
+          (item) => `
+            <li class="merge-row">
+              <span class="merge-name">${escapeHtml(item.occasion)}</span>
+              <span class="merge-meta">${formatDateTime(item.generatedAt)} · ${item.dinerCount} 人 · ¥${item.totalCost.toFixed(2)}</span>
+            </li>`,
+        )
+        .join('')
+    : '<li class="merge-empty">无</li>';
+
+  return `
+    <div class="modal-backdrop" data-action="close-merge-preview">
+      <div class="modal">
+        <div class="section-header">
+          <div>
+            <h2>合并预览</h2>
+            <p>当前设备的数据不会被清空，下方是合并后将要发生的变化（图片也会一并合并）。</p>
+          </div>
+          <button data-action="close-merge-preview">关闭</button>
+        </div>
+
+        ${
+          hasChanges
+            ? ''
+            : '<div class="empty-card">这份备份与当前数据没有可合并的新内容。</div>'
+        }
+
+        <div class="merge-section">
+          <div class="field-title">新增菜品（${summary.addedDishes}）</div>
+          <ul class="merge-list">${addedDishRows}</ul>
+        </div>
+
+        <div class="merge-section">
+          <div class="field-title">合并已有菜品（${summary.updatedDishes}）</div>
+          <ul class="merge-list">${mergedDishRows}</ul>
+        </div>
+
+        <div class="merge-section">
+          <div class="field-title">新增分类 / 标签 / 历史清单</div>
+          <ul class="merge-list">
+            <li class="merge-row"><span class="merge-name">分类</span><span class="merge-meta">${
+              details.addedCategories.length ? escapeHtml(details.addedCategories.join('、')) : '无'
+            }</span></li>
+            <li class="merge-row"><span class="merge-name">标签</span><span class="merge-meta">${
+              details.addedTags.length ? escapeHtml(details.addedTags.join('、')) : '无'
+            }</span></li>
+            <li class="merge-row"><span class="merge-name">历史清单</span><span class="merge-meta">新增 ${summary.addedChecklists} 份${
+              summary.duplicateChecklists ? ` · 已跳过重复 ${summary.duplicateChecklists} 份` : ''
+            }</span></li>
+          </ul>
+        </div>
+
+        ${
+          details.addedChecklists.length
+            ? `
+          <div class="merge-section">
+            <div class="field-title">新增的历史清单明细</div>
+            <ul class="merge-list">${checklistRows}</ul>
+          </div>`
+            : ''
+        }
+
+        <div class="note-box">提示：请勿重复合并同一份备份，否则点单次数会重复累加；重复的历史清单会被自动跳过。</div>
+
+        <div class="footer-bar">
+          <button class="primary-btn" data-action="confirm-merge" ${hasChanges ? '' : 'disabled'}>确认合并</button>
+          <button data-action="cancel-merge">取消</button>
+        </div>
+      </div>
     </div>
   `;
 }
@@ -849,6 +961,41 @@ async function handleAction(target) {
   if (action === 'open-merge') {
     document.querySelector('#backup-merge-input')?.click();
   }
+
+  if (action === 'confirm-merge') {
+    const backup = state.mergePreview?.backup;
+    if (!backup) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const applied = await mergeImportBackup(backup);
+      state.mergePreview = null;
+      await refreshData();
+      render();
+      window.alert(
+        `合并完成！\n新增 ${applied.addedDishes} 道菜，合并 ${applied.updatedDishes} 道已有菜，` +
+          `并合并了 ${applied.addedCategories} 个分类、${applied.addedTags} 个标签、${applied.addedChecklists} 份历史清单。\n\n` +
+          `提示：请勿重复合并同一份备份，否则点单次数会重复累加。`,
+      );
+    } catch (error) {
+      console.error(error);
+      window.alert(`合并失败：${error?.message || '请重试'}`);
+    } finally {
+      setBusy(false);
+    }
+    return;
+  }
+
+  if (action === 'cancel-merge' || action === 'close-merge-preview') {
+    // 背景遮罩仅在直接点击遮罩本身时关闭，点击弹窗内部不关闭。
+    if (action === 'close-merge-preview' && target !== actionTarget) {
+      return;
+    }
+    state.mergePreview = null;
+    render();
+    return;
+  }
 }
 
 async function handleInput(target) {
@@ -928,28 +1075,12 @@ async function handleChange(target) {
         throw new Error('备份文件格式不正确');
       }
       const localSnapshot = await getAllSnapshot();
-      const { summary } = computeMergedData(localSnapshot, backup.data);
-      const confirmed = window.confirm(
-        `即将与对方的数据合并（当前设备的数据不会被清空）：\n\n` +
-          `• 新增菜品：${summary.addedDishes} 道\n` +
-          `• 合并已有菜品：${summary.updatedDishes} 道（同名菜品会累加点单次数、合并标签）\n` +
-          `• 合并分类：${summary.addedCategories} 个、标签：${summary.addedTags} 个、清单：${summary.addedChecklists} 份\n\n` +
-          `确定继续吗？`,
-      );
-      if (!confirmed) {
-        return;
-      }
-      const applied = await mergeImportBackup(backup);
-      await refreshData();
+      const { summary, details } = computeMergedData(localSnapshot, backup.data);
+      state.mergePreview = { backup, summary, details };
       render();
-      window.alert(
-        `合并完成！\n新增 ${applied.addedDishes} 道菜，合并 ${applied.updatedDishes} 道已有菜，` +
-          `并合并了 ${applied.addedCategories} 个分类、${applied.addedTags} 个标签、${applied.addedChecklists} 份清单。\n\n` +
-          `提示：请勿重复合并同一份备份，否则点单次数会重复累加。`,
-      );
     } catch (error) {
       console.error(error);
-      window.alert(`合并失败：${error?.message || '文件格式不正确或读取错误'}`);
+      window.alert(`无法读取备份：${error?.message || '文件格式不正确或读取错误'}`);
     } finally {
       setBusy(false);
       target.value = '';

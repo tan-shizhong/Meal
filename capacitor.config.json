@@ -1,0 +1,6 @@
+{
+  "appId": "com.mealdiary.local",
+  "appName": "饭搭子本地版",
+  "webDir": "dist",
+  "bundledWebRuntime": false
+}

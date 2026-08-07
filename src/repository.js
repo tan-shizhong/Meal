@@ -468,6 +468,124 @@ export async function importBackup(backup) {
   await replaceAllSnapshot(backup.data);
 }
 
+function clampRating(value) {
+  const number = Number(value) || 0;
+  return Math.min(5, Math.max(1, Math.round(number)));
+}
+
+// 按菜名（忽略大小写与首尾空格）合并两人各自的菜品。
+// 同名菜品：保留本机记录为基础，累加对方的点单次数、合并标签，其余字段取较完整的一方。
+function mergeDishes(localDishes = [], incomingDishes = []) {
+  const map = new Map();
+  let addedDishes = 0;
+  let updatedDishes = 0;
+  const keyOf = (dish) => String(dish.name || '').trim().toLowerCase();
+
+  localDishes.forEach((dish) => {
+    const key = keyOf(dish);
+    if (key) {
+      map.set(key, { ...dish });
+    }
+  });
+
+  incomingDishes.forEach((dish) => {
+    const key = keyOf(dish);
+    if (!key) {
+      return;
+    }
+    const existing = map.get(key);
+    if (existing) {
+      map.set(key, {
+        ...existing,
+        orderCount: (Number(existing.orderCount) || 0) + (Number(dish.orderCount) || 0),
+        tags: Array.from(new Set([...(existing.tags || []), ...(dish.tags || [])])),
+        rating: clampRating(((Number(existing.rating) || 0) + (Number(dish.rating) || 0)) / 2),
+        review: existing.review || dish.review || '',
+        note: existing.note || dish.note || '',
+        cost: Number(existing.cost) > 0 ? existing.cost : Number(dish.cost) || 0,
+        category: existing.category || dish.category || '',
+        imageData: existing.imageData || dish.imageData || '',
+        createdAt: Math.min(Number(existing.createdAt) || Date.now(), Number(dish.createdAt) || Date.now()),
+        updatedAt: Math.max(Number(existing.updatedAt) || 0, Number(dish.updatedAt) || 0),
+      });
+      updatedDishes += 1;
+    } else {
+      map.set(key, { ...dish });
+      addedDishes += 1;
+    }
+  });
+
+  return {
+    dishes: Array.from(map.values()).map(normalizeDish),
+    addedDishes,
+    updatedDishes,
+  };
+}
+
+// 计算合并后的数据快照与摘要，不写入存储（纯函数，便于预览）。
+export function computeMergedData(localData = {}, incomingData = {}) {
+  const localDishes = (localData.dishes || []).map(normalizeDish);
+  const incomingDishes = (incomingData.dishes || []).map(normalizeDish);
+  const { dishes, addedDishes, updatedDishes } = mergeDishes(localDishes, incomingDishes);
+
+  const categories = normalizeCategoryList([
+    ...(localData.categories || []),
+    ...(incomingData.categories || []),
+  ]);
+  const localCategorySet = new Set(normalizeCategoryList(localData.categories || []));
+  const addedCategories = categories.filter((item) => !localCategorySet.has(item)).length;
+
+  const tags = normalizeTagList([...(localData.tags || []), ...(incomingData.tags || [])]);
+  const localTagNames = new Set(
+    (localData.tags || []).map((tag) => (typeof tag === 'string' ? tag : tag?.name || '')),
+  );
+  const addedTags = tags.filter((tag) => !localTagNames.has(tag.name)).length;
+
+  const localChecklists = (localData.checklists || []).map(normalizeChecklist);
+  const incomingChecklists = (incomingData.checklists || []).map(normalizeChecklist);
+  const seenChecklistIds = new Set(localChecklists.map((item) => item.id));
+  const checklists = [...localChecklists];
+  let addedChecklists = 0;
+  incomingChecklists.forEach((item) => {
+    if (!seenChecklistIds.has(item.id)) {
+      checklists.push(item);
+      seenChecklistIds.add(item.id);
+      addedChecklists += 1;
+    }
+  });
+
+  const merged = {
+    ...localData,
+    dishes,
+    categories,
+    tags,
+    checklists,
+    menuDraft: localData.menuDraft ?? incomingData.menuDraft,
+  };
+
+  return {
+    data: merged,
+    summary: {
+      addedDishes,
+      updatedDishes,
+      addedCategories,
+      addedTags,
+      addedChecklists,
+    },
+  };
+}
+
+// 读取本机数据并与对方的备份合并后写回。返回合并摘要。
+export async function mergeImportBackup(backup) {
+  if (!backup || typeof backup !== 'object' || !backup.data) {
+    throw new Error('备份文件格式不正确');
+  }
+  const localSnapshot = await getAllSnapshot();
+  const { data: merged, summary } = computeMergedData(localSnapshot, backup.data);
+  await replaceAllSnapshot(merged);
+  return summary;
+}
+
 export async function generateChecklistFromDraft() {
   const [dishes, draft] = await Promise.all([getDishes(), getMenuDraft()]);
   const selectedDishes = draft.items

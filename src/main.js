@@ -18,6 +18,8 @@ import {
   getMenuDraft,
   getTags,
   importBackup,
+  mergeImportBackup,
+  computeMergedData,
   renameCategory,
   saveDish,
   saveMenuDraft,
@@ -25,6 +27,7 @@ import {
   updateMenuItemQuantity,
 } from './repository.js';
 import { downloadJson, escapeHtml, formatDateTime, readFileAsDataUrl, readFileAsText } from './utils.js';
+import { getAllSnapshot } from './storage.js';
 
 const app = document.querySelector('#app');
 
@@ -123,6 +126,7 @@ function renderHeader() {
       <div class="header-actions">
         <button data-action="open-export">导出备份</button>
         <button data-action="open-import">导入备份</button>
+        <button data-action="open-merge">合并导入</button>
       </div>
     </header>
   `;
@@ -551,6 +555,7 @@ function render() {
       </main>
       ${state.dishDraft ? renderDishForm() : ''}
       <input type="file" id="backup-import-input" accept="application/json" hidden />
+      <input type="file" id="backup-merge-input" accept="application/json" hidden />
     </div>
   `;
 }
@@ -840,6 +845,10 @@ async function handleAction(target) {
   if (action === 'open-import') {
     document.querySelector('#backup-import-input')?.click();
   }
+
+  if (action === 'open-merge') {
+    document.querySelector('#backup-merge-input')?.click();
+  }
 }
 
 async function handleInput(target) {
@@ -904,6 +913,47 @@ async function handleChange(target) {
     await refreshData();
     render();
     target.value = '';
+  }
+
+  if (target.id === 'backup-merge-input') {
+    const file = target.files?.[0];
+    if (!file) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const text = await readFileAsText(file);
+      const backup = JSON.parse(text);
+      if (!backup || typeof backup !== 'object' || !backup.data) {
+        throw new Error('备份文件格式不正确');
+      }
+      const localSnapshot = await getAllSnapshot();
+      const { summary } = computeMergedData(localSnapshot, backup.data);
+      const confirmed = window.confirm(
+        `即将与对方的数据合并（当前设备的数据不会被清空）：\n\n` +
+          `• 新增菜品：${summary.addedDishes} 道\n` +
+          `• 合并已有菜品：${summary.updatedDishes} 道（同名菜品会累加点单次数、合并标签）\n` +
+          `• 合并分类：${summary.addedCategories} 个、标签：${summary.addedTags} 个、清单：${summary.addedChecklists} 份\n\n` +
+          `确定继续吗？`,
+      );
+      if (!confirmed) {
+        return;
+      }
+      const applied = await mergeImportBackup(backup);
+      await refreshData();
+      render();
+      window.alert(
+        `合并完成！\n新增 ${applied.addedDishes} 道菜，合并 ${applied.updatedDishes} 道已有菜，` +
+          `并合并了 ${applied.addedCategories} 个分类、${applied.addedTags} 个标签、${applied.addedChecklists} 份清单。\n\n` +
+          `提示：请勿重复合并同一份备份，否则点单次数会重复累加。`,
+      );
+    } catch (error) {
+      console.error(error);
+      window.alert(`合并失败：${error?.message || '文件格式不正确或读取错误'}`);
+    } finally {
+      setBusy(false);
+      target.value = '';
+    }
   }
 }
 

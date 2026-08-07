@@ -12,6 +12,13 @@ export function formatDateTime(timestamp) {
   return `${year}-${month}-${day} ${hour}:${minute}`;
 }
 
+export function formatDateKey(date) {
+  const year = date.getFullYear();
+  const month = `${date.getMonth() + 1}`.padStart(2, '0');
+  const day = `${date.getDate()}`.padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function escapeHtml(text) {
   return String(text || '')
     .replaceAll('&', '&amp;')

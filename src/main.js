@@ -6,27 +6,33 @@ import {
   addTag,
   bootstrapLocalData,
   clearMenuDraft,
+  clearWeekDay,
   deleteCategory,
   deleteDish,
   deleteTag,
   exportBackup,
   generateChecklistFromDraft,
+  generateChecklistFromWeek,
   getCategories,
   getChecklistById,
   getChecklists,
   getDishes,
   getMenuDraft,
   getTags,
+  getWeeklyPlan,
   importBackup,
   mergeImportBackup,
   computeMergedData,
+  removeDishFromWeek,
   renameCategory,
   saveDish,
   saveMenuDraft,
   updateChecklistItemQuantity,
   updateMenuItemQuantity,
+  updateWeekItemQuantity,
+  addDishToWeek,
 } from './repository.js';
-import { downloadJson, escapeHtml, formatDateTime, readFileAsDataUrl, readFileAsText } from './utils.js';
+import { downloadJson, escapeHtml, formatDateKey, formatDateTime, readFileAsDataUrl, readFileAsText } from './utils.js';
 import { getAllSnapshot } from './storage.js';
 
 const app = document.querySelector('#app');
@@ -41,6 +47,11 @@ const state = {
   menuDraft: null,
   checklists: [],
   selectedChecklistId: null,
+  weeklyPlan: {},
+  weekOffset: 0,
+  weekPickerDay: null,
+  weekFilterCategory: '全部',
+  weekKeyword: '',
   editingDishId: null,
   dishDraft: null,
   mergePreview: null,
@@ -92,6 +103,7 @@ async function refreshData() {
   state.dishes = await getDishes();
   state.menuDraft = await getMenuDraft();
   state.checklists = await getChecklists();
+  state.weeklyPlan = await getWeeklyPlan();
   if (state.selectedChecklistId) {
     const checklist = await getChecklistById(state.selectedChecklistId);
     if (!checklist) {
@@ -137,7 +149,9 @@ function renderTabs() {
   const tabs = [
     ['library', '菜品库'],
     ['menu', '本次菜单'],
+    ['weekly', '周菜单'],
     ['checklists', '历史清单'],
+    ['stats', '统计'],
   ];
 
   return `
@@ -406,6 +420,324 @@ function renderChecklistDetail(checklist) {
   `;
 }
 
+const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
+
+function getWeekDays(offset) {
+  const now = new Date();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const day = base.getDay();
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  base.setDate(base.getDate() + diffToMonday + offset * 7);
+  const days = [];
+  for (let index = 0; index < 7; index += 1) {
+    days.push(new Date(base.getFullYear(), base.getMonth(), base.getDate() + index));
+  }
+  return days;
+}
+
+function resolveWeekItems(items = []) {
+  return items
+    .map((item) => {
+      const dish = state.dishes.find((entry) => entry.id === item.dishId);
+      if (!dish) {
+        return null;
+      }
+      const quantity = Number(item.quantity) || 1;
+      const totalCost = Number(dish.cost || 0) * quantity;
+      return { ...dish, quantity, totalCost };
+    })
+    .filter(Boolean);
+}
+
+function renderWeekly() {
+  const days = getWeekDays(state.weekOffset);
+  const todayKey = formatDateKey(new Date());
+  const plan = state.weeklyPlan || {};
+
+  const weekItems = [];
+  Object.values(plan).forEach((day) => {
+    (day.items || []).forEach((item) => weekItems.push(item));
+  });
+  const weekResolved = resolveWeekItems(weekItems);
+  const weekServings = weekResolved.reduce((sum, item) => sum + item.quantity, 0);
+  const weekCost = weekResolved.reduce((sum, item) => sum + item.totalCost, 0);
+
+  return `
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>周菜单规划</h2>
+          <p>把想做的菜安排到具体某一天，提前规划一周吃什么。</p>
+        </div>
+      </div>
+
+      <div class="week-nav">
+        <button data-action="week-prev">‹ 上一周</button>
+        <button class="primary-btn" data-action="week-today">回到本周</button>
+        <button data-action="week-next">下一周 ›</button>
+        <button data-action="week-generate-all">生成本周清单</button>
+      </div>
+
+      <div class="stats-grid week-summary">
+        <article class="stat-card"><strong>${weekResolved.length}</strong><span>本周计划菜品</span></article>
+        <article class="stat-card"><strong>${weekServings}</strong><span>本周计划份数</span></article>
+        <article class="stat-card"><strong>¥${weekCost.toFixed(2)}</strong><span>本周预估花费</span></article>
+      </div>
+    </section>
+
+    <section class="week-board">
+      ${days.map((date) => renderWeekDay(date, todayKey, plan)).join('')}
+    </section>
+  `;
+}
+
+function renderWeekDay(date, todayKey, plan) {
+  const key = formatDateKey(date);
+  const label = WEEKDAY_LABELS[(date.getDay() + 6) % 7];
+  const isToday = key === todayKey;
+  const day = plan[key];
+  const resolved = resolveWeekItems(day?.items || []);
+  const dayCost = resolved.reduce((sum, dish) => sum + dish.totalCost, 0);
+
+  return `
+    <article class="week-card ${isToday ? 'week-card--today' : ''}">
+      <div class="week-day-head">
+        <div class="week-day-name">周${label}${isToday ? ' · 今天' : ''}</div>
+        <div class="week-day-date">${key.slice(5)}</div>
+      </div>
+
+      <div class="week-day-items">
+        ${
+          resolved.length
+            ? resolved
+                .map(
+                  (dish) => `
+            <div class="week-dish">
+              ${
+                dish.imageData
+                  ? `<img class="week-dish-img" src="${dish.imageData}" alt="${escapeHtml(dish.name)}" data-action="preview-image" data-image="${dish.imageData}" />`
+                  : `<div class="week-dish-img week-dish-img--empty">${escapeHtml(dish.name.slice(0, 1))}</div>`
+              }
+              <div class="week-dish-info">
+                <div class="week-dish-name">${escapeHtml(dish.name)}</div>
+                <div class="dish-meta">¥${Number(dish.cost || 0).toFixed(2)} × ${dish.quantity} = ¥${dish.totalCost.toFixed(2)}</div>
+              </div>
+              <div class="qty-box">
+                <button data-action="week-qty-down" data-key="${key}" data-id="${dish.id}" data-qty="${dish.quantity}">-</button>
+                <span>${dish.quantity}</span>
+                <button data-action="week-qty-up" data-key="${key}" data-id="${dish.id}" data-qty="${dish.quantity}">+</button>
+              </div>
+              <button class="week-dish-remove" data-action="week-remove" data-key="${key}" data-id="${dish.id}">×</button>
+            </div>`,
+                )
+                .join('')
+            : '<div class="week-empty">还没有安排</div>'
+        }
+      </div>
+
+      <div class="week-day-foot">
+        <span class="week-day-cost">小计 ¥${dayCost.toFixed(2)}</span>
+        <div class="week-day-actions">
+          <button data-action="week-add" data-key="${key}">加菜</button>
+          ${resolved.length ? `<button class="primary-btn" data-action="week-generate" data-key="${key}">生成清单</button>` : ''}
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderWeekPicker() {
+  const filtered = state.dishes.filter((dish) => {
+    const matchesCategory =
+      state.weekFilterCategory === '全部' || dish.category === state.weekFilterCategory;
+    const keyword = state.weekKeyword.trim().toLowerCase();
+    const matchesKeyword =
+      !keyword ||
+      [dish.name, dish.review, dish.note, dish.category, ...(dish.tags || [])]
+        .join(' ')
+        .toLowerCase()
+        .includes(keyword);
+    return matchesCategory && matchesKeyword;
+  });
+
+  return `
+    <div class="modal-backdrop" data-action="close-week-picker">
+      <div class="modal">
+        <div class="section-header">
+          <div>
+            <h2>选择菜品加入这天</h2>
+            <p>点一下即可加入，可继续加多道菜。</p>
+          </div>
+          <button class="primary-btn" data-action="close-week-picker">完成</button>
+        </div>
+
+        <div class="form-grid">
+          <input class="search-input" data-field="weekKeyword" placeholder="搜索菜名、标签、备注" value="${escapeHtml(state.weekKeyword)}" />
+        </div>
+
+        <div class="category-list">
+          ${['全部', ...state.categories]
+            .map(
+              (category) => `
+                <button class="category-chip ${state.weekFilterCategory === category ? 'category-chip--active' : ''}" data-action="week-pick-category" data-category="${escapeHtml(category)}">
+                  ${escapeHtml(category)}
+                </button>
+              `,
+            )
+            .join('')}
+        </div>
+
+        <div class="card-grid week-picker-grid">
+          ${
+            filtered.length
+              ? filtered
+                  .map(
+                    (dish) => `
+              <button class="week-pick-item" data-action="week-pick-dish" data-id="${dish.id}">
+                ${
+                  dish.imageData
+                    ? `<img src="${dish.imageData}" alt="${escapeHtml(dish.name)}" />`
+                    : `<div class="week-pick-img--empty">${escapeHtml(dish.name.slice(0, 1))}</div>`
+                }
+                <span class="week-pick-name">${escapeHtml(dish.name)}</span>
+                <span class="week-pick-meta">¥${Number(dish.cost || 0).toFixed(2)} · 已点 ${dish.orderCount}</span>
+              </button>`,
+                  )
+                  .join('')
+              : '<div class="empty-card">没有匹配的菜。</div>'
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderStats() {
+  const dishes = state.dishes;
+  const checklists = state.checklists;
+  const totalDishes = dishes.length;
+  const totalCookTimes = dishes.reduce((sum, dish) => sum + (Number(dish.orderCount) || 0), 0);
+  const totalSpend = dishes.reduce(
+    (sum, dish) => sum + Number(dish.cost || 0) * (Number(dish.orderCount) || 0),
+    0,
+  );
+  const totalChecklists = checklists.length;
+
+  const top = [...dishes]
+    .sort((left, right) => (Number(right.orderCount) || 0) - (Number(left.orderCount) || 0))
+    .slice(0, 10);
+  const maxOrder = Math.max(1, ...top.map((dish) => Number(dish.orderCount) || 0));
+
+  const catCount = {};
+  dishes.forEach((dish) => {
+    catCount[dish.category] = (catCount[dish.category] || 0) + 1;
+  });
+  const catEntries = Object.entries(catCount).sort((left, right) => right[1] - left[1]);
+  const maxCat = Math.max(1, ...catEntries.map((entry) => entry[1]));
+
+  const catSpend = {};
+  dishes.forEach((dish) => {
+    catSpend[dish.category] = (catSpend[dish.category] || 0) + Number(dish.cost || 0) * (Number(dish.orderCount) || 0);
+  });
+  const catSpendEntries = Object.entries(catSpend).sort((left, right) => right[1] - left[1]);
+  const maxSpend = Math.max(1, ...catSpendEntries.map((entry) => entry[1]));
+
+  const recent = [...checklists].sort((left, right) => left.generatedAt - right.generatedAt).slice(-12);
+  const maxChecklistCost = Math.max(1, ...recent.map((item) => Number(item.totalCost) || 0));
+  const avgPerPerson = checklists.length
+    ? checklists.reduce((sum, item) => sum + (Number(item.totalCost) || 0) / (Number(item.dinerCount) || 1), 0) /
+      checklists.length
+    : 0;
+
+  return `
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>统计看板</h2>
+          <p>基于菜品库与聚餐清单自动汇总，数据都保存在本机。</p>
+        </div>
+      </div>
+      <div class="stats-grid">
+        <article class="stat-card"><strong>${totalDishes}</strong><span>菜品总数</span></article>
+        <article class="stat-card"><strong>${totalCookTimes}</strong><span>累计做菜次数</span></article>
+        <article class="stat-card"><strong>¥${totalSpend.toFixed(2)}</strong><span>累计花费估算</span></article>
+        <article class="stat-card"><strong>${totalChecklists}</strong><span>聚餐次数</span></article>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header"><div><h2>最爱榜单</h2><p>按做菜次数排序的前十道菜。</p></div></div>
+      ${
+        top.length
+          ? `<div class="bar-list">${top
+              .map(
+                (dish) => `
+            <div class="bar-row">
+              <span class="bar-label">${escapeHtml(dish.name)}</span>
+              <div class="bar-track"><div class="bar-fill" style="width:${((Number(dish.orderCount) || 0) / maxOrder) * 100}%"></div></div>
+              <span class="bar-value">${Number(dish.orderCount) || 0} 次</span>
+            </div>`,
+              )
+              .join('')}</div>`
+          : '<div class="empty-card">还没有菜品数据。</div>'
+      }
+    </section>
+
+    <section class="panel">
+      <div class="section-header"><div><h2>分类分布</h2><p>各分类下的菜品数量。</p></div></div>
+      <div class="bar-list">
+        ${catEntries
+          .map(
+            ([name, count]) => `
+          <div class="bar-row">
+            <span class="bar-label">${escapeHtml(name)}</span>
+            <div class="bar-track"><div class="bar-fill bar-fill--olive" style="width:${(count / maxCat) * 100}%"></div></div>
+            <span class="bar-value">${count} 道</span>
+          </div>`,
+          )
+          .join('')}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header"><div><h2>花费分布</h2><p>各分类「成本 × 做菜次数」的累计估算。</p></div></div>
+      <div class="bar-list">
+        ${catSpendEntries
+          .map(
+            ([name, spend]) => `
+          <div class="bar-row">
+            <span class="bar-label">${escapeHtml(name)}</span>
+            <div class="bar-track"><div class="bar-fill bar-fill--berry" style="width:${(spend / maxSpend) * 100}%"></div></div>
+            <span class="bar-value">¥${Number(spend).toFixed(2)}</span>
+          </div>`,
+          )
+          .join('')}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header"><div><h2>聚餐花费趋势</h2><p>最近 ${recent.length} 次聚餐的金额与人均。</p></div></div>
+      <div class="stats-grid">
+        <article class="stat-card"><strong>¥${avgPerPerson.toFixed(2)}</strong><span>人均花费（均值）</span></article>
+      </div>
+      ${
+        recent.length
+          ? `<div class="bar-list">${recent
+              .map(
+                (item) => `
+            <div class="bar-row">
+              <span class="bar-label">${formatDateTime(item.generatedAt).slice(0, 10)}</span>
+              <div class="bar-track"><div class="bar-fill bar-fill--ocean" style="width:${(Number(item.totalCost) || 0) / maxChecklistCost * 100}%"></div></div>
+              <span class="bar-value">¥${Number(item.totalCost || 0).toFixed(2)} · 人均 ¥${(Number(item.totalCost || 0) / (Number(item.dinerCount) || 1)).toFixed(2)}</span>
+            </div>`,
+              )
+              .join('')}</div>`
+          : '<div class="empty-card">还没有聚餐清单。</div>'
+      }
+    </section>
+  `;
+}
+
 function renderDishForm() {
   if (!state.dishDraft) {
     return '';
@@ -545,6 +877,10 @@ function render() {
       ? renderLibrary()
       : state.activeTab === 'menu'
       ? renderMenu()
+      : state.activeTab === 'weekly'
+      ? renderWeekly()
+      : state.activeTab === 'stats'
+      ? renderStats()
       : renderChecklists();
 
   app.innerHTML = `
@@ -556,6 +892,7 @@ function render() {
       </main>
       ${state.dishDraft ? renderDishForm() : ''}
       ${state.mergePreview ? renderMergePreview() : ''}
+      ${state.weekPickerDay ? renderWeekPicker() : ''}
       <input type="file" id="backup-import-input" accept="application/json" hidden />
       <input type="file" id="backup-merge-input" accept="application/json" hidden />
     </div>
@@ -948,6 +1285,96 @@ async function handleAction(target) {
     return;
   }
 
+  if (action === 'week-prev') {
+    state.weekOffset -= 1;
+    render();
+    return;
+  }
+
+  if (action === 'week-next') {
+    state.weekOffset += 1;
+    render();
+    return;
+  }
+
+  if (action === 'week-today') {
+    state.weekOffset = 0;
+    render();
+    return;
+  }
+
+  if (action === 'week-add') {
+    state.weekPickerDay = actionTarget.dataset.key;
+    state.weekKeyword = '';
+    state.weekFilterCategory = '全部';
+    render();
+    return;
+  }
+
+  if (action === 'close-week-picker') {
+    if (action === 'close-week-picker' && target !== actionTarget) {
+      return;
+    }
+    state.weekPickerDay = null;
+    render();
+    return;
+  }
+
+  if (action === 'week-pick-category') {
+    state.weekFilterCategory = actionTarget.dataset.category;
+    render();
+    return;
+  }
+
+  if (action === 'week-pick-dish') {
+    await addDishToWeek(state.weekPickerDay, actionTarget.dataset.id);
+    await refreshData();
+    render();
+    return;
+  }
+
+  if (action === 'week-qty-up' || action === 'week-qty-down') {
+    const currentQty = Number(actionTarget.dataset.qty);
+    const nextQty = action === 'week-qty-up' ? currentQty + 1 : currentQty - 1;
+    await updateWeekItemQuantity(actionTarget.dataset.key, actionTarget.dataset.id, nextQty);
+    await refreshData();
+    render();
+    return;
+  }
+
+  if (action === 'week-remove') {
+    await removeDishFromWeek(actionTarget.dataset.key, actionTarget.dataset.id);
+    await refreshData();
+    render();
+    return;
+  }
+
+  if (action === 'week-generate') {
+    const checklist = await generateChecklistFromWeek(actionTarget.dataset.key);
+    if (!checklist) {
+      window.alert('这一天还没有安排菜品。');
+      return;
+    }
+    await refreshData();
+    state.activeTab = 'checklists';
+    state.selectedChecklistId = checklist.id;
+    render();
+    return;
+  }
+
+  if (action === 'week-generate-all') {
+    const checklist = await generateChecklistFromWeek('all');
+    if (!checklist) {
+      window.alert('本周还没有安排任何菜品。');
+      return;
+    }
+    await refreshData();
+    state.activeTab = 'checklists';
+    state.selectedChecklistId = checklist.id;
+    render();
+    return;
+  }
+
   if (action === 'open-export') {
     const snapshot = await exportBackup();
     downloadJson(`meal-diary-backup-${Date.now()}.json`, snapshot);
@@ -1001,6 +1428,12 @@ async function handleAction(target) {
 async function handleInput(target) {
   if (target.dataset.field === 'keyword') {
     state.keyword = target.value;
+    render();
+    return;
+  }
+
+  if (target.dataset.field === 'weekKeyword') {
+    state.weekKeyword = target.value;
     render();
     return;
   }

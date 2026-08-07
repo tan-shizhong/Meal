@@ -12,6 +12,7 @@ const KEYS = {
   tags: 'tags',
   menuDraft: 'menuDraft',
   checklists: 'checklists',
+  weeklyPlan: 'weeklyPlan',
 };
 
 function createId(prefix) {
@@ -142,6 +143,10 @@ export async function bootstrapLocalData() {
 
   if (!checklists) {
     await setValue(KEYS.checklists, []);
+  }
+
+  if (!(await getValue(KEYS.weeklyPlan, null))) {
+    await setValue(KEYS.weeklyPlan, {});
   }
 
   if (!dishes) {
@@ -383,6 +388,63 @@ export async function clearMenuDraft() {
       updatedAt: Date.now(),
     }),
   );
+}
+
+export async function getWeeklyPlan() {
+  return (await getValue(KEYS.weeklyPlan, {})) || {};
+}
+
+export async function addDishToWeek(dateKey, dishId) {
+  const plan = await getWeeklyPlan();
+  const day = plan[dateKey] || { items: [] };
+  const existing = day.items.find((item) => item.dishId === dishId);
+  if (existing) {
+    existing.quantity += 1;
+  } else {
+    day.items.push({ dishId, quantity: 1 });
+  }
+  plan[dateKey] = day;
+  await setValue(KEYS.weeklyPlan, plan);
+  return day;
+}
+
+export async function updateWeekItemQuantity(dateKey, dishId, quantity) {
+  const plan = await getWeeklyPlan();
+  const day = plan[dateKey];
+  if (!day) {
+    return null;
+  }
+  day.items = day.items
+    .map((item) => (item.dishId === dishId ? { ...item, quantity } : item))
+    .filter((item) => item.quantity > 0);
+  if (day.items.length) {
+    plan[dateKey] = day;
+  } else {
+    delete plan[dateKey];
+  }
+  await setValue(KEYS.weeklyPlan, plan);
+  return day;
+}
+
+export async function removeDishFromWeek(dateKey, dishId) {
+  const plan = await getWeeklyPlan();
+  const day = plan[dateKey];
+  if (!day) {
+    return;
+  }
+  day.items = day.items.filter((item) => item.dishId !== dishId);
+  if (day.items.length) {
+    plan[dateKey] = day;
+  } else {
+    delete plan[dateKey];
+  }
+  await setValue(KEYS.weeklyPlan, plan);
+}
+
+export async function clearWeekDay(dateKey) {
+  const plan = await getWeeklyPlan();
+  delete plan[dateKey];
+  await setValue(KEYS.weeklyPlan, plan);
 }
 
 export async function getChecklists() {
@@ -643,20 +705,58 @@ export async function mergeImportBackup(backup) {
 }
 
 export async function generateChecklistFromDraft() {
-  const [dishes, draft] = await Promise.all([getDishes(), getMenuDraft()]);
-  const selectedDishes = draft.items
+  const draft = await getMenuDraft();
+  return buildChecklistFromItems(draft.items, {
+    occasion: draft.occasion || '未命名菜单',
+    dinerCount: Number(draft.dinerCount || 0),
+    note: draft.note || '',
+  });
+}
+
+const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
+
+export async function generateChecklistFromWeek(dateKey) {
+  const plan = await getWeeklyPlan();
+  let items = [];
+  let occasion = '本周菜单';
+
+  if (dateKey && dateKey !== 'all') {
+    items = (plan[dateKey]?.items || []).map((item) => ({ ...item }));
+    const date = new Date(`${dateKey}T00:00:00`);
+    const weekday = WEEKDAY_LABELS[(date.getDay() + 6) % 7];
+    occasion = `周${weekday}菜单`;
+  } else {
+    Object.values(plan).forEach((day) => {
+      (day.items || []).forEach((item) => {
+        const existing = items.find((entry) => entry.dishId === item.dishId);
+        if (existing) {
+          existing.quantity += item.quantity;
+        } else {
+          items.push({ ...item });
+        }
+      });
+    });
+    occasion = '本周菜单';
+  }
+
+  return buildChecklistFromItems(items, { occasion, dinerCount: 2 });
+}
+
+async function buildChecklistFromItems(items = [], meta = {}) {
+  const dishes = await getDishes();
+  const selectedDishes = items
     .map((item) => {
       const dish = dishes.find((entry) => entry.id === item.dishId);
       if (!dish) {
         return null;
       }
-
-      const totalCost = Number(dish.cost || 0) * item.quantity;
+      const quantity = Number(item.quantity) || 1;
+      const totalCost = Number(dish.cost || 0) * quantity;
       return {
         dishId: dish.id,
         name: dish.name,
         category: dish.category,
-        quantity: item.quantity,
+        quantity,
         note: dish.note || '',
         rating: dish.rating,
         cost: Number(dish.cost || 0),
@@ -677,9 +777,9 @@ export async function generateChecklistFromDraft() {
 
   const checklist = await saveChecklist({
     id: createId('checklist'),
-    occasion: draft.occasion || '未命名菜单',
-    dinerCount: Number(draft.dinerCount || 0),
-    note: draft.note || '',
+    occasion: meta.occasion || '未命名菜单',
+    dinerCount: Number(meta.dinerCount || 0),
+    note: meta.note || '',
     suggestion: selectedDishes.length >= 4 ? '菜单已经比较完整了。' : '建议再补一道菜让搭配更平衡。',
     totalDishTypes: selectedDishes.length,
     totalServings: selectedDishes.reduce((sum, item) => sum + item.quantity, 0),
